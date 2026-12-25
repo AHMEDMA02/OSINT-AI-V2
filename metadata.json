@@ -1,0 +1,8 @@
+{
+  "name": "OSINT·AI Platform",
+  "description": "Multi-agent open-source intelligence platform for investigating IPs, domains, emails, usernames, phone numbers, and images.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

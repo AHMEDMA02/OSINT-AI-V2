@@ -1,0 +1,70 @@
+services:
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # Main OSINT-AI platform
+  # ─────────────────────────────────────────────────────────────────────────
+  osint-ai:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: osint-ai
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+
+    volumes:
+      # ── Persistent data ──────────────────────────────────────────────────
+      - ./reports:/app/reports
+      - ./logs:/app/logs
+
+      # ── Reuse host sf_venv — NO reinstall needed ─────────────────────────
+      # WSL path:  /mnt/c/Users/ahmed/Desktop/OSINT_AI/osint-ai-platform/sf_venv
+      # Docker on Windows resolves WSL paths automatically when using
+      # Docker Desktop with WSL2 integration enabled.
+      # The venv is mounted read-only; the container only reads packages.
+      - type: bind
+        source: ./sf_venv
+        target: /sf_venv
+        read_only: true
+
+    environment:
+      # Tell Python where to find packages from the mounted venv
+      - PYTHONPATH=/sf_venv/lib/python3.13/site-packages
+      # Make sure scripts in the venv bin are on PATH (e.g. sherlock, uvicorn)
+      - PATH=/sf_venv/bin:/usr/local/bin:/usr/bin:/bin
+
+      - SPIDERFOOT_URL=http://spiderfoot:5001
+
+    env_file:
+      - .env
+
+    depends_on:
+      spiderfoot:
+        condition: service_started
+
+    networks:
+      - osint-net
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # SpiderFoot — separate container, own Dockerfile in ./spiderfoot/
+  # ─────────────────────────────────────────────────────────────────────────
+  spiderfoot:
+    build:
+      context: ./spiderfoot
+      dockerfile: Dockerfile
+    container_name: spiderfoot
+    restart: unless-stopped
+    ports:
+      - "5001:5001"
+    volumes:
+      - spiderfoot_data:/var/lib/spiderfoot
+    networks:
+      - osint-net
+
+volumes:
+  spiderfoot_data:
+    driver: local
+
+networks:
+  osint-net:
+    driver: bridge

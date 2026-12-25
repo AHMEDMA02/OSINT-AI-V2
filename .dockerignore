@@ -1,0 +1,36 @@
+# ── Version control ───────────────────────────────────────────────────────────
+.git
+.gitignore
+
+# ── Python bytecode ───────────────────────────────────────────────────────────
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.mypy_cache
+
+# ── Virtual environments (mounted at runtime, not baked in) ───────────────────
+sf_venv/
+.venv/
+venv/
+env/
+
+# ── Secrets / config ──────────────────────────────────────────────────────────
+.env
+# keep .env.example so devs know what vars are needed
+!.env.example
+
+# ── Runtime output (bind-mounted) ─────────────────────────────────────────────
+reports/
+logs/
+*.log
+
+# ── SpiderFoot (has its own build context) ────────────────────────────────────
+spiderfoot/
+
+# ── OS noise ──────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ── Node (not used here but safety net) ──────────────────────────────────────
+node_modules/

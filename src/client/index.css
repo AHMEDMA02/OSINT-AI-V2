@@ -1,0 +1,121 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --canvas: #070b14;
+    --surface: #0d1422;
+    --elevated: #131c2e;
+    --hairline: rgba(148, 163, 184, 0.12);
+    --hairline-strong: rgba(56, 189, 248, 0.28);
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background-color: var(--canvas);
+    color: #e2e8f0;
+    font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  body {
+    background-image:
+      radial-gradient(ellipse 90% 55% at 18% -10%, rgba(14, 165, 233, 0.08), transparent 60%),
+      radial-gradient(ellipse 70% 45% at 88% 10%, rgba(16, 185, 129, 0.045), transparent 55%);
+    background-attachment: fixed;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: "Plus Jakarta Sans", "DM Sans", sans-serif;
+    letter-spacing: -0.02em;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Polished surface card helper */
+.soc-panel {
+  background: linear-gradient(180deg, rgba(15, 22, 35, 0.96) 0%, rgba(11, 17, 29, 0.96) 100%);
+  border: 1px solid rgba(148, 163, 184, 0.12);
+  box-shadow: 0 10px 30px -18px rgba(0, 0, 0, 0.75);
+}
+
+.soc-panel-hover {
+  transition: border-color 180ms ease, transform 180ms ease, background-color 180ms ease;
+}
+
+.soc-panel-hover:hover {
+  border-color: rgba(56, 189, 248, 0.32);
+  transform: translateY(-1px);
+}
+
+/* Subtle dark scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.2);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.36);
+}
+
+@keyframes fadeSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-view {
+  animation: fadeSlideIn 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media print {
+  html,
+  body,
+  #root {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #0f172a !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-surface {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    border-color: #cbd5e1 !important;
+    box-shadow: none !important;
+  }
+
+  .print-surface * {
+    color: #0f172a !important;
+  }
+}
