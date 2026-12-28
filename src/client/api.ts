@@ -66,14 +66,51 @@ export interface NvidiaTestResult {
 
 export type StreamCallback = (event: string, data: any) => void;
 
+export interface AuthStatus {
+  authRequired: boolean;
+  authenticated: boolean;
+  tokenConfigured: boolean;
+  mode: "production" | "development";
+}
+
+// Held strictly in JS memory (never localStorage, sessionStorage, or cookies).
+let sessionToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setAuthToken(token: string | null): void {
+  sessionToken = token && token.trim() ? token.trim() : null;
+}
+
+export function clearAuthToken(): void {
+  sessionToken = null;
+}
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
+}
+
+function buildAuthHeaders(extra?: HeadersInit): Headers {
+  const headers = new Headers(extra);
+  if (sessionToken) {
+    headers.set("Authorization", `Bearer ${sessionToken}`);
+  }
+  return headers;
+}
+
 async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, {
+    ...init,
+    headers: buildAuthHeaders(init?.headers),
+  });
   const text = await res.text();
   let data: any = null;
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
     data = null;
+  }
+  if (res.status === 401 && !url.startsWith("/api/auth/")) {
+    unauthorizedHandler?.();
   }
   if (!res.ok) {
     throw new Error(data?.error || `Request failed (${res.status})`);
@@ -82,6 +119,17 @@ async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthStatus: () => jsonRequest<AuthStatus>("/api/auth/status"),
+
+  login: (token: string) =>
+    jsonRequest<{ ok: boolean; authRequired: boolean; sessionToken: string | null }>("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    }),
+
+  logout: () => jsonRequest<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+
   getNvidiaStatus: () => jsonRequest<NvidiaStatus>("/api/nvidia/status"),
 
   configureNvidia: (body: { apiKey: string; testNow?: boolean }) =>
@@ -174,9 +222,39 @@ export const api = {
     }),
 
   getExportUrl: (runId: string) => `/api/investigations/${encodeURIComponent(runId)}/export`,
+
+  downloadExport: async (runId: string) => {
+    const res = await fetch(`/api/investigations/${encodeURIComponent(runId)}/export`, {
+      method: "GET",
+      headers: buildAuthHeaders(),
+    });
+    if (res.status === 401) {
+      unauthorizedHandler?.();
+      throw new Error("Authentication required.");
+    }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(errText || `Export failed (${res.status})`);
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get("content-disposition") || "";
+    const match = disp.match(/filename="([^"]+)"/i);
+    const filename = match ? match[1] : `osint-report-${runId}.json`;
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(objectUrl);
+  },
 };
 
 async function consumeSseResponse(res: Response, onEvent: StreamCallback): Promise<void> {
+  if (res.status === 401) {
+    unauthorizedHandler?.();
+  }
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
     let msg = `Investigation failed to start (${res.status})`;
@@ -236,7 +314,7 @@ export async function streamInvestigation(params: {
 }): Promise<void> {
   const res = await fetch("/api/investigations/start", {
     method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    headers: buildAuthHeaders({ "Content-Type": "application/json", Accept: "text/event-stream" }),
     body: JSON.stringify({
       target: params.target,
       depth: params.depth,
@@ -261,7 +339,7 @@ export async function streamImageInvestigation(params: {
 
   const res = await fetch("/api/investigations/start-image", {
     method: "POST",
-    headers: { Accept: "text/event-stream" },
+    headers: buildAuthHeaders({ Accept: "text/event-stream" }),
     body: fd,
     signal: params.signal,
   });

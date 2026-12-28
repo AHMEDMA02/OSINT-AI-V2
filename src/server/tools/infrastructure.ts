@@ -1,7 +1,12 @@
 import dns from "node:dns/promises";
 import net from "node:net";
 import tls from "node:tls";
-import { isPrivateOrReservedIp, validatePublicHttpTarget } from "../security.js";
+import {
+  isPrivateOrReservedIp,
+  safePublicFetch,
+  validateAndResolvePublicTarget,
+  type ValidatedPublicTarget,
+} from "../security.js";
 
 async function safeFetchJson(url: string, timeoutMs = 9000, signal?: AbortSignal): Promise<any | null> {
   try {
@@ -231,10 +236,17 @@ export async function toolWhoisRdap(target: string, signal?: AbortSignal): Promi
   };
 }
 
-function inspectLiveTls(host: string): Promise<Record<string, any> | null> {
+function inspectLiveTls(target: ValidatedPublicTarget): Promise<Record<string, any> | null> {
+  const host = target.url.hostname.replace(/^\[|\]$/g, "");
   return new Promise((resolve) => {
     const socket = tls.connect(
-      { host, port: 443, servername: host, rejectUnauthorized: false, timeout: 6000 },
+      {
+        host: target.address,
+        port: 443,
+        servername: net.isIP(host) ? undefined : host,
+        rejectUnauthorized: false,
+        timeout: 6000,
+      },
       () => {
         try {
           const cert = socket.getPeerCertificate(true);
@@ -282,7 +294,7 @@ export async function toolSslCert(target: string, signal?: AbortSignal): Promise
   }
 
   const [liveCert, crtData] = await Promise.all([
-    validatePublicHttpTarget(`https://${host}`).then(() => inspectLiveTls(host)).catch(() => null),
+    validateAndResolvePublicTarget(`https://${host}`).then((validated) => inspectLiveTls(validated)).catch(() => null),
     net.isIP(host) ? Promise.resolve(null) : safeFetchJson(`https://crt.sh/?q=${encodeURIComponent(host)}&output=json`, 11000, signal),
   ]);
 
@@ -314,28 +326,21 @@ export async function toolSslCert(target: string, signal?: AbortSignal): Promise
 }
 
 export async function toolHttpProbe(target: string, signal?: AbortSignal): Promise<{ data: Record<string, any>; sourceUrl?: string }> {
-  const url = await validatePublicHttpTarget(target);
-  const combined = signal && typeof AbortSignal.any === "function"
-    ? AbortSignal.any([AbortSignal.timeout(9000), signal])
-    : AbortSignal.timeout(9000);
-
-  const res = await fetch(url.toString(), {
-    method: "GET",
-    redirect: "follow",
+  const res = await safePublicFetch(target, {
     headers: { "User-Agent": "Mozilla/5.0 (compatible; OSINT-AI-Platform/2.0)" },
-    signal: combined,
+    timeoutMs: 9000,
+    maxRedirects: 5,
+    maxBytes: 256 * 1024,
+    signal,
   });
 
-  // Ensure redirect didn't land on private IP
-  await validatePublicHttpTarget(res.url);
-
-  const html = (await res.text()).slice(0, 60000);
+  const html = res.text.slice(0, 60000);
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const title = titleMatch ? titleMatch[1].replace(/\s+/g, " ").trim().slice(0, 200) : null;
   const metaDesc = html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)?.[1] || null;
   const generator = html.match(/<meta[^>]+name=["']generator["'][^>]+content=["']([^"']+)["']/i)?.[1] || null;
 
-  const h = (name: string) => res.headers.get(name);
+  const h = (name: string) => res.getHeader(name) || null;
   const securityHeaders = {
     strictTransportSecurity: Boolean(h("strict-transport-security")),
     contentSecurityPolicy: Boolean(h("content-security-policy")),
@@ -363,7 +368,7 @@ export async function toolHttpProbe(target: string, signal?: AbortSignal): Promi
   return {
     data: {
       url: res.url,
-      statusCode: res.status,
+      statusCode: res.statusCode,
       title,
       metaDescription: metaDesc?.slice(0, 240) || undefined,
       server: h("server") || undefined,
@@ -371,6 +376,7 @@ export async function toolHttpProbe(target: string, signal?: AbortSignal): Promi
       securityHeaders,
       missingSecurityHeaders,
       technologies,
+      redirectChain: res.redirectChain.length ? res.redirectChain : undefined,
     },
     sourceUrl: res.url,
   };
@@ -483,20 +489,20 @@ export async function toolShodanIntel(target: string, signal?: AbortSignal): Pro
 }
 
 export async function toolRobotsSitemap(target: string, signal?: AbortSignal): Promise<{ data: Record<string, any>; sourceUrl?: string }> {
-  const baseUrl = await validatePublicHttpTarget(target);
-  const origin = baseUrl.origin;
+  const validated = await validateAndResolvePublicTarget(target);
+  const origin = validated.url.origin;
 
   const fetchText = async (pathStr: string): Promise<string | null> => {
     try {
-      const combined = signal && typeof AbortSignal.any === "function"
-        ? AbortSignal.any([AbortSignal.timeout(7000), signal])
-        : AbortSignal.timeout(7000);
-      const res = await fetch(`${origin}${pathStr}`, {
+      const res = await safePublicFetch(`${origin}${pathStr}`, {
         headers: { "User-Agent": "OSINT-AI-Platform/2.0" },
-        signal: combined,
+        timeoutMs: 7000,
+        maxRedirects: 5,
+        maxBytes: 32 * 1024,
+        signal,
       });
-      if (!res.ok) return null;
-      return (await res.text()).slice(0, 8000);
+      if (res.statusCode < 200 || res.statusCode >= 300) return null;
+      return res.text.slice(0, 8000);
     } catch {
       return null;
     }

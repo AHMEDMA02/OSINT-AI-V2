@@ -9,15 +9,90 @@ import type {
   TargetType,
   VerificationStatus,
 } from "../../shared/types.js";
+import { z } from "zod";
 import { getAppSettings, getNvidiaApiKey, getNvidiaModel, shortId } from "../config.js";
 import { callNemotronVLJson, NvidiaApiError } from "../nvidiaClient.js";
-import { INJECTION_PATTERNS } from "../security.js";
+import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from "../security.js";
 import { saveInvestigation } from "../store.js";
 import { selectToolsForTarget } from "../tools/index.js";
 import { InvestigationContext, type StreamEmitter } from "./context.js";
 import { ingestToolResult } from "./extractors.js";
 
 const ACTIVE_CONTROLLERS = new Map<string, AbortController>();
+
+export function getMaxConcurrentInvestigations(): number {
+  const raw = Number(process.env.MAX_CONCURRENT_INVESTIGATIONS || 3);
+  return Number.isFinite(raw) && raw >= 1 ? Math.min(20, Math.floor(raw)) : 3;
+}
+
+export function getActiveInvestigationCount(): number {
+  return ACTIVE_CONTROLLERS.size;
+}
+
+const TargetExtractionSchema = z.object({
+  targets: z
+    .array(
+      z.object({
+        value: z.string().trim().min(1).max(256),
+        type: z.enum(["ip", "domain", "email", "username", "phone", "name"]),
+        confidence: z.number().min(0).max(1).optional().default(0.75),
+      })
+    )
+    .optional()
+    .default([]),
+  intent: z.string().max(120).optional(),
+});
+
+const MissionPlanSchema = z.object({
+  planSummary: z.string().max(1000).optional(),
+  focusAreas: z.array(z.string().max(120)).max(12).optional(),
+});
+
+const CorrelationSchema = z.object({
+  summary: z.string().max(1200).optional(),
+  additionalLinks: z
+    .array(
+      z.object({
+        title: z.string().max(200),
+        detail: z.string().max(1000),
+        confidence: z.number().min(0).max(1).optional().default(0.65),
+      })
+    )
+    .max(8)
+    .optional()
+    .default([]),
+});
+
+const VerificationAuditSchema = z.object({
+  summary: z.string().max(1200).optional(),
+  assessments: z
+    .array(
+      z.object({
+        id: z.string().max(40),
+        status: z.enum(["verified", "inferred", "unverified"]),
+        contradiction: z.string().max(500).optional(),
+        note: z.string().max(500).optional(),
+      })
+    )
+    .optional()
+    .default([]),
+});
+
+const ReportSchema = z.object({
+  executiveSummary: z.string().max(4000).optional(),
+  riskLevel: z.enum(["LOW", "MEDIUM", "HIGH", "CRITICAL", "UNKNOWN"]).optional(),
+  riskRationale: z.string().max(2000).optional(),
+  methodology: z.string().max(2000).optional(),
+  keyFindings: z.array(z.string().max(1000)).max(30).optional(),
+  verifiedSummary: z.string().max(3000).optional(),
+  inferredSummary: z.string().max(3000).optional(),
+  unverifiedSummary: z.string().max(3000).optional(),
+  infrastructureSummary: z.string().max(3000).optional(),
+  digitalFootprintSummary: z.string().max(3000).optional(),
+  exposureSummary: z.string().max(3000).optional(),
+  recommendations: z.array(z.string().max(800)).max(20).optional(),
+  limitations: z.array(z.string().max(800)).max(20).optional(),
+});
 
 export function cancelInvestigation(runId: string): boolean {
   const ctrl = ACTIVE_CONTROLLERS.get(runId);
@@ -133,12 +208,7 @@ export async function runMultiAgentInvestigation(params: {
     ctx.updateAgent("orchestrator", { status: "running", currentTask: "Parsing targets and planning mission" });
     ctx.addTimeline("planning", "Orchestrator started target parsing", "info", "orchestrator");
 
-    let safeInput = params.rawInput.trim();
-    if (!params.imagePath && INJECTION_PATTERNS.test(safeInput)) {
-      ctx.updateAgent("orchestrator", { addWarning: "Prompt injection pattern detected and stripped." });
-      ctx.postMessage("orchestrator", "broadcast", "warning", "Potential prompt injection pattern neutralized in input.");
-      safeInput = safeInput.replace(INJECTION_PATTERNS, "").trim();
-    }
+    const safeInput = params.rawInput.trim();
 
     let targets: ParsedTarget[];
     if (params.imagePath) {
@@ -148,24 +218,25 @@ export async function runMultiAgentInvestigation(params: {
       targets = regexParseTargets(safeInput);
       if (targets.length === 0) {
         ctx.postMessage("orchestrator", "orchestrator", "plan", "Using Nemotron VL to extract structured targets from free-form prompt.");
-        const extracted = await callNemotronVLJson<{ targets?: ParsedTarget[]; intent?: string }>({
-          signal: ctx.signal,
-          enableThinking: false,
-          maxTokens: 1024,
-          temperature: 0.1,
-          messages: [
-            {
-              role: "system",
-              content:
-                'Extract public OSINT investigation targets from user input. Return strict JSON: {"targets":[{"value":"...","type":"ip|domain|email|username|phone|name","confidence":0.0}],"intent":"short label"}.',
-            },
-            { role: "user", content: safeInput },
-          ],
-        });
-        targets = Array.isArray(extracted?.targets)
-          ? extracted.targets.filter((t) => t?.value && t?.type)
-          : [];
-        if (extracted?.intent) ctx.intent = extracted.intent;
+        const extracted = await callNemotronVLJson(
+          {
+            signal: ctx.signal,
+            enableThinking: false,
+            maxTokens: 1024,
+            temperature: 0.1,
+            messages: [
+              {
+                role: "system",
+                content:
+                  `${UNTRUSTED_DATA_SYSTEM_RULE}\nExtract public OSINT investigation targets from user input. Return strict JSON: {"targets":[{"value":"...","type":"ip|domain|email|username|phone|name","confidence":0.0}],"intent":"short label"}.`,
+              },
+              { role: "user", content: wrapUntrustedData("user_input", safeInput) },
+            ],
+          },
+          TargetExtractionSchema
+        );
+        targets = extracted.targets.filter((t) => t.value && t.type);
+        if (extracted.intent) ctx.intent = extracted.intent;
       }
     }
 
@@ -213,24 +284,32 @@ export async function runMultiAgentInvestigation(params: {
     const activeSpecialistIds = [...new Set(plannedTasks.map((t) => t.agentId))];
     let planNote = `Dispatched ${plannedTasks.length} tool(s) across ${activeSpecialistIds.length} specialized agent(s) at ${depth} depth.`;
     try {
-      const planJson = await callNemotronVLJson<{ planSummary?: string; focusAreas?: string[] }>({
-        signal: ctx.signal,
-        enableThinking: false,
-        maxTokens: 1024,
-        temperature: 0.1,
-        messages: [
-          {
-            role: "system",
-            content:
-              'You are the Orchestrator Agent of an OSINT platform. Respond ONLY with strict JSON: {"planSummary":"1-2 sentence mission plan","focusAreas":["area1","area2"]}.',
-          },
-          {
-            role: "user",
-            content: `Targets: ${JSON.stringify(ctx.targets)}. Depth: ${depth}. Planned agents: ${activeSpecialistIds.join(", ")}. Planned tools: ${plannedTasks.map((p) => p.toolId).join(", ")}.`,
-          },
-        ],
-      });
-      if (planJson?.planSummary) planNote = planJson.planSummary;
+      const planJson = await callNemotronVLJson(
+        {
+          signal: ctx.signal,
+          enableThinking: false,
+          maxTokens: 1024,
+          temperature: 0.1,
+          messages: [
+            {
+              role: "system",
+              content:
+                `${UNTRUSTED_DATA_SYSTEM_RULE}\nYou are the Orchestrator Agent of an OSINT platform. Respond ONLY with strict JSON: {"planSummary":"1-2 sentence mission plan","focusAreas":["area1","area2"]}.`,
+            },
+            {
+              role: "user",
+              content: wrapUntrustedData("mission_inputs", {
+                targets: ctx.targets,
+                depth,
+                plannedAgents: activeSpecialistIds,
+                plannedTools: plannedTasks.map((p) => p.toolId),
+              }),
+            },
+          ],
+        },
+        MissionPlanSchema
+      );
+      if (planJson.planSummary) planNote = planJson.planSummary;
     } catch (err) {
       // If Nemotron VL rejects key / unavailable / rate-limited, fail loudly & honestly!
       throw err;
@@ -322,32 +401,32 @@ export async function runMultiAgentInvestigation(params: {
 
     let correlationNote = `Linked ${ctx.entities.length} entities via ${ctx.edges.length} evidence-backed relationships.`;
     try {
-      const corrJson = await callNemotronVLJson<{
-        summary?: string;
-        additionalLinks?: Array<{ title: string; detail: string; confidence: number }>;
-      }>({
-        signal: ctx.signal,
-        enableThinking: false,
-        maxTokens: 2048,
-        temperature: 0.15,
-        messages: [
-          {
-            role: "system",
-            content:
-              'You are the Data Correlation Agent. Analyze ONLY the supplied OSINT entities and findings. Identify concrete cross-source relationships without inventing facts. Return strict JSON: {"summary":"1-2 sentences","additionalLinks":[{"title":"...","detail":"...","confidence":0.0}]}.',
-          },
-          {
-            role: "user",
-            content: JSON.stringify({
-              targets: ctx.targets,
-              entities: ctx.entities.slice(0, 45).map((e) => ({ value: e.value, type: e.type, status: e.status, sources: e.sources })),
-              findings: ctx.findings.map((f) => ({ id: f.id, category: f.category, title: f.title, status: f.status })),
-            }),
-          },
-        ],
-      });
-      if (corrJson?.summary) correlationNote = corrJson.summary;
-      for (const link of (corrJson?.additionalLinks || []).slice(0, 4)) {
+      const corrJson = await callNemotronVLJson(
+        {
+          signal: ctx.signal,
+          enableThinking: false,
+          maxTokens: 2048,
+          temperature: 0.15,
+          messages: [
+            {
+              role: "system",
+              content:
+                `${UNTRUSTED_DATA_SYSTEM_RULE}\nYou are the Data Correlation Agent. Analyze ONLY the supplied OSINT entities and findings inside <UNTRUSTED_DATA>. Identify concrete cross-source relationships without inventing facts. Return strict JSON: {"summary":"1-2 sentences","additionalLinks":[{"title":"...","detail":"...","confidence":0.0}]}.`,
+            },
+            {
+              role: "user",
+              content: wrapUntrustedData("correlation_context", {
+                targets: ctx.targets,
+                entities: ctx.entities.slice(0, 45).map((e) => ({ value: e.value, type: e.type, status: e.status, sources: e.sources })),
+                findings: ctx.findings.map((f) => ({ id: f.id, category: f.category, title: f.title, status: f.status })),
+              }),
+            },
+          ],
+        },
+        CorrelationSchema
+      );
+      if (corrJson.summary) correlationNote = corrJson.summary;
+      for (const link of corrJson.additionalLinks.slice(0, 4)) {
         if (link?.title && link?.detail) {
           ctx.addFinding({
             category: "identity",
@@ -381,43 +460,38 @@ export async function runMultiAgentInvestigation(params: {
 
     if (settings.autoVerify && ctx.findings.length > 0) {
       try {
-        const audit = await callNemotronVLJson<{
-          assessments?: Array<{
-            id: string;
-            status: VerificationStatus;
-            contradiction?: string;
-            note?: string;
-          }>;
-          summary?: string;
-        }>({
-          signal: ctx.signal,
-          enableThinking: false,
-          maxTokens: 2560,
-          temperature: 0.1,
-          messages: [
-            {
-              role: "system",
-              content:
-                'You are the Verification Agent. Audit every finding strictly against its evidenceIds. Rules: "verified" = directly returned by high-reliability public API/tool with evidence; "inferred" = logically deduced or approximate (e.g. IP geo, visual clues, username match); "unverified" = weak single source or missing evidence. Flag real contradictions only. Return strict JSON: {"summary":"...","assessments":[{"id":"F-1","status":"verified|inferred|unverified","contradiction":""}]}.',
-            },
-            {
-              role: "user",
-              content: JSON.stringify({
-                findings: ctx.findings.map((f) => ({
-                  id: f.id,
-                  category: f.category,
-                  title: f.title,
-                  detail: f.detail,
-                  currentStatus: f.status,
-                  evidenceIds: f.evidenceIds,
-                  reliability: f.reliability,
-                })),
-              }),
-            },
-          ],
-        });
+        const audit = await callNemotronVLJson(
+          {
+            signal: ctx.signal,
+            enableThinking: false,
+            maxTokens: 2560,
+            temperature: 0.1,
+            messages: [
+              {
+                role: "system",
+                content:
+                  `${UNTRUSTED_DATA_SYSTEM_RULE}\nYou are the Verification Agent. Audit every finding strictly against its evidenceIds. Rules: "verified" = directly returned by high-reliability public API/tool with evidence; "inferred" = logically deduced or approximate (e.g. IP geo, visual clues, username match); "unverified" = weak single source or missing evidence. Flag real contradictions only. Return strict JSON: {"summary":"...","assessments":[{"id":"F-1","status":"verified|inferred|unverified","contradiction":""}]}.`,
+              },
+              {
+                role: "user",
+                content: wrapUntrustedData("findings_to_audit", {
+                  findings: ctx.findings.map((f) => ({
+                    id: f.id,
+                    category: f.category,
+                    title: f.title,
+                    detail: f.detail,
+                    currentStatus: f.status,
+                    evidenceIds: f.evidenceIds,
+                    reliability: f.reliability,
+                  })),
+                }),
+              },
+            ],
+          },
+          VerificationAuditSchema
+        );
 
-        for (const a of audit?.assessments || []) {
+        for (const a of audit.assessments) {
           const f = ctx.findings.find((item) => item.id === a.id);
           if (!f) continue;
           if (["verified", "inferred", "unverified"].includes(a.status)) {
@@ -465,35 +539,35 @@ export async function runMultiAgentInvestigation(params: {
     ctx.updateAgent("reporting", { status: "running", currentTask: "Generating intelligence report via Nemotron VL" });
     ctx.addTimeline("reporting", "Reporting Agent synthesizing final dossier", "info", "reporting");
 
-    const repJson = await callNemotronVLJson<Partial<InvestigationReport>>({
-      signal: ctx.signal,
-      enableThinking: false,
-      maxTokens: 4096,
-      temperature: 0.2,
-      messages: [
-        {
-          role: "system",
-          content:
-            'You are the Reporting Agent of a professional OSINT intelligence platform. Synthesize ONLY facts present in the supplied findings and evidence. Clearly distinguish verified, inferred, and unverified information, and cite evidence IDs like [EV-1]. Return strict JSON matching: {"executiveSummary":"","riskLevel":"LOW|MEDIUM|HIGH|CRITICAL","riskRationale":"","methodology":"","keyFindings":[""],"verifiedSummary":"","inferredSummary":"","unverifiedSummary":"","infrastructureSummary":"","digitalFootprintSummary":"","exposureSummary":"","recommendations":[""],"limitations":[""]}.',
-        },
-        {
-          role: "user",
-          content: JSON.stringify({
-            targets: ctx.targets,
-            depth,
-            stats: ctx.toRecord().stats,
-            findings: ctx.findings,
-            evidenceIndex: ctx.evidence.map((e) => ({ id: e.id, source: e.sourceName, reliability: e.reliability, summary: e.summary })),
-            failedTools: ctx.toolResults.filter((t) => t.status === "error").map((t) => ({ tool: t.toolId, error: t.error })),
-          }),
-        },
-      ],
-    });
+    const repJson = await callNemotronVLJson(
+      {
+        signal: ctx.signal,
+        enableThinking: false,
+        maxTokens: 4096,
+        temperature: 0.2,
+        messages: [
+          {
+            role: "system",
+            content:
+              `${UNTRUSTED_DATA_SYSTEM_RULE}\nYou are the Reporting Agent of a professional OSINT intelligence platform. Synthesize ONLY facts present in the supplied findings and evidence inside <UNTRUSTED_DATA>. Clearly distinguish verified, inferred, and unverified information, and cite evidence IDs like [EV-1]. Return strict JSON matching: {"executiveSummary":"","riskLevel":"LOW|MEDIUM|HIGH|CRITICAL","riskRationale":"","methodology":"","keyFindings":[""],"verifiedSummary":"","inferredSummary":"","unverifiedSummary":"","infrastructureSummary":"","digitalFootprintSummary":"","exposureSummary":"","recommendations":[""],"limitations":[""]}.`,
+          },
+          {
+            role: "user",
+            content: wrapUntrustedData("investigation_dossier", {
+              targets: ctx.targets,
+              depth,
+              stats: ctx.toRecord().stats,
+              findings: ctx.findings,
+              evidenceIndex: ctx.evidence.map((e) => ({ id: e.id, source: e.sourceName, reliability: e.reliability, summary: e.summary })),
+              failedTools: ctx.toolResults.filter((t) => t.status === "error").map((t) => ({ tool: t.toolId, error: t.error })),
+            }),
+          },
+        ],
+      },
+      ReportSchema
+    );
 
-    const validRisks: RiskLevel[] = ["LOW", "MEDIUM", "HIGH", "CRITICAL", "UNKNOWN"];
-    const riskLevel: RiskLevel = validRisks.includes(repJson?.riskLevel as RiskLevel)
-      ? (repJson.riskLevel as RiskLevel)
-      : "UNKNOWN";
+    const riskLevel: RiskLevel = repJson.riskLevel || "UNKNOWN";
 
     ctx.report = {
       executiveSummary: repJson?.executiveSummary || "No summary generated.",

@@ -363,13 +363,14 @@ export function WorkspaceView({
                   <Bookmark className="w-3.5 h-3.5" fill={record.bookmarked ? "currentColor" : "none"} />
                   <span>{record.bookmarked ? "Saved" : "Bookmark"}</span>
                 </button>
-                <a
-                  href={api.getExportUrl(record.runId)}
+                <button
+                  type="button"
+                  onClick={() => api.downloadExport(record.runId).catch(() => null)}
                   className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-slate-300 text-xs transition-colors whitespace-nowrap shrink-0"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>JSON</span>
-                </a>
+                </button>
                 <button
                   type="button"
                   onClick={() => window.print()}

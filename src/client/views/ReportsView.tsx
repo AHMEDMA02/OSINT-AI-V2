@@ -156,13 +156,14 @@ export function ReportsView({
                 >
                   <Bookmark className="w-3.5 h-3.5" fill={selectedRecord.bookmarked ? "currentColor" : "none"} />
                 </button>
-                <a
-                  href={api.getExportUrl(selectedRecord.runId)}
+                <button
+                  type="button"
+                  onClick={() => api.downloadExport(selectedRecord.runId).catch(() => null)}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700/80 bg-[#151D2E] hover:bg-slate-800 text-xs text-slate-200 whitespace-nowrap shrink-0"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>Export JSON</span>
-                </a>
+                </button>
                 <button
                   type="button"
                   onClick={() => window.print()}

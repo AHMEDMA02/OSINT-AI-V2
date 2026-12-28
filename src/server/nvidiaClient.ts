@@ -622,9 +622,27 @@ export function extractJsonFromText<T>(raw: string): T {
   }
 }
 
-export async function callNemotronVLJson<T>(opts: NvidiaCallOptions): Promise<T> {
+export async function callNemotronVLJson<T>(
+  opts: NvidiaCallOptions,
+  schema?: { safeParse: (input: unknown) => { success: true; data: T } | { success: false; error: { issues: Array<{ path: PropertyKey[]; message: string }> } } }
+): Promise<T> {
   const raw = await callNemotronVL(opts);
-  return extractJsonFromText<T>(raw);
+  const parsed = extractJsonFromText<unknown>(raw);
+  if (schema) {
+    const validated = schema.safeParse(parsed);
+    if (validated.success === false) {
+      const issueSummary = validated.error.issues
+        .slice(0, 3)
+        .map((i) => `${i.path.map(String).join(".") || "root"}: ${i.message}`)
+        .join("; ");
+      throw new NvidiaApiError(
+        "INVALID_RESPONSE",
+        `Model JSON response did not match expected schema (${issueSummary}).`
+      );
+    }
+    return validated.data;
+  }
+  return parsed as T;
 }
 
 export interface NvidiaDiagnosticResult {

@@ -12,6 +12,7 @@ import {
   Loader2,
   ShieldCheck,
   AlertCircle,
+  LogOut,
 } from "lucide-react";
 import type {
   AgentSnapshot,
@@ -24,12 +25,15 @@ import type {
 } from "../shared/types";
 import {
   api,
+  clearAuthToken,
+  setUnauthorizedHandler,
   streamImageInvestigation,
   streamInvestigation,
   type DashboardMetrics,
   type InvestigationSummary,
 } from "./api";
 import { ApiSetupGate } from "./components/ApiSetupGate";
+import { LoginGate } from "./components/LoginGate";
 import { DashboardView } from "./views/DashboardView";
 import { WorkspaceView } from "./views/WorkspaceView";
 import { AgentCenterView } from "./views/AgentCenterView";
@@ -59,6 +63,8 @@ const VIEW_TITLES: Record<ViewId, string> = {
 
 export default function App() {
   const [booting, setBooting] = useState(true);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
   const [view, setView] = useState<ViewId>("dashboard");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -85,6 +91,32 @@ export default function App() {
   const streamAbortRef = useRef<AbortController | null>(null);
   const currentRunIdRef = useRef<string | null>(null);
 
+  const loadWorkspaceData = useCallback(async () => {
+    const [nv, st, ag, tpl, tls, m, list] = await Promise.all([
+      api.getNvidiaStatus(),
+      api.getSettings(),
+      api.getAgents(),
+      api.getTemplates(),
+      api.getTools(),
+      api.getDashboard(),
+      api.listInvestigations(),
+    ]);
+    setNvidiaStatus(nv);
+    setSettings(st);
+    setAgentDefs(ag);
+    setTemplates(tpl);
+    setTools(tls.tools);
+    setMetrics(m);
+    setSummaries(list);
+    if (list.length > 0) {
+      const latest = await api.getInvestigation(list[0].runId).catch(() => null);
+      if (latest) {
+        setReportRecord(latest);
+        setActiveRecord(latest);
+      }
+    }
+  }, []);
+
   const refreshArchiveAndMetrics = useCallback(async () => {
     try {
       const [m, list] = await Promise.all([api.getDashboard(), api.listInvestigations()]);
@@ -97,35 +129,49 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearAuthToken();
+      setAuthRequired(true);
+      setAuthenticated(false);
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
     (async () => {
       try {
-        const [nv, st, ag, tpl, tls, m, list] = await Promise.all([
-          api.getNvidiaStatus(),
-          api.getSettings(),
-          api.getAgents(),
-          api.getTemplates(),
-          api.getTools(),
-          api.getDashboard(),
-          api.listInvestigations(),
-        ]);
-        setNvidiaStatus(nv);
-        setSettings(st);
-        setAgentDefs(ag);
-        setTemplates(tpl);
-        setTools(tls.tools);
-        setMetrics(m);
-        setSummaries(list);
-        if (list.length > 0) {
-          const latest = await api.getInvestigation(list[0].runId).catch(() => null);
-          if (latest) {
-            setReportRecord(latest);
-            setActiveRecord(latest);
-          }
+        const auth = await api.getAuthStatus();
+        setAuthRequired(auth.authRequired);
+        if (auth.authRequired && !auth.authenticated) {
+          setAuthenticated(false);
+          return;
         }
+        setAuthenticated(true);
+        await loadWorkspaceData();
+      } catch {
+        // Keep booting false so user sees error/login cleanly
       } finally {
         setBooting(false);
       }
     })();
+  }, [loadWorkspaceData]);
+
+  const handleAuthenticated = useCallback(async () => {
+    setAuthenticated(true);
+    setBooting(true);
+    try {
+      await loadWorkspaceData();
+    } finally {
+      setBooting(false);
+    }
+  }, [loadWorkspaceData]);
+
+  const handleSignOut = useCallback(async () => {
+    await api.logout().catch(() => null);
+    clearAuthToken();
+    setActiveRecord(null);
+    setReportRecord(null);
+    setAuthenticated(false);
   }, []);
 
   const handleSseEvent = useCallback((event: string, data: any) => {
@@ -288,6 +334,10 @@ export default function App() {
     );
   }
 
+  if (authRequired && !authenticated) {
+    return <LoginGate onAuthenticated={handleAuthenticated} />;
+  }
+
   // Mandatory first-launch gate until an NVIDIA API key is configured
   if (!nvidiaStatus?.configured) {
     return (
@@ -353,7 +403,7 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-800/80">
+        <div className="p-4 border-t border-slate-800/80 space-y-2">
           <button
             type="button"
             onClick={() => setView("settings")}
@@ -374,6 +424,16 @@ export default function App() {
               {nvidiaStatus.latencyMs != null ? ` · ${nvidiaStatus.latencyMs}ms` : ""}
             </p>
           </button>
+          {authRequired && (
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="w-full flex items-center justify-center gap-2 rounded-xl border border-slate-800 hover:border-rose-500/40 hover:bg-rose-500/10 py-2 text-xs text-slate-400 hover:text-rose-300 transition-colors"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign out</span>
+            </button>
+          )}
         </div>
       </aside>
 

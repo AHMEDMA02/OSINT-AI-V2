@@ -29,8 +29,25 @@ import {
 } from "./src/server/store.js";
 import { executeTool, getToolCatalog, getToolDefinition } from "./src/server/tools/index.js";
 import { AGENT_DEFINITIONS, INVESTIGATION_TEMPLATES } from "./src/server/agents/definitions.js";
-import { cancelInvestigation, runMultiAgentInvestigation } from "./src/server/agents/orchestrator.js";
+import {
+  cancelInvestigation,
+  getActiveInvestigationCount,
+  getMaxConcurrentInvestigations,
+  runMultiAgentInvestigation,
+} from "./src/server/agents/orchestrator.js";
 import type { StreamEmitter } from "./src/server/agents/context.js";
+import {
+  assertAuthConfigForProduction,
+  createSessionToken,
+  extractBearerToken,
+  getConfiguredAccessToken,
+  isAuthRequired,
+  isRequestAuthenticated,
+  requireAuth,
+  revokeSessionToken,
+  timingSafeTokenEqual,
+} from "./src/server/auth.js";
+import { createRateLimiter } from "./src/server/rateLimit.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === "production";
@@ -133,31 +150,114 @@ const notesSchema = z.object({
   notes: z.string().max(10000),
 });
 
+const loginSchema = z.object({
+  token: z.string().trim().min(1).max(300),
+});
+
 async function startServer(): Promise<void> {
+  // Fail closed in production if APP_ACCESS_TOKEN is unset.
+  assertAuthConfigForProduction();
+
   const app = express();
   app.set("trust proxy", 1);
   app.disable("x-powered-by");
 
   app.use(express.json({ limit: "2mb" }));
 
-  // Basic security headers for API & HTML responses
+  // Security headers including CSP compatible with AI Studio preview iframe & Google Fonts
+  const cspDirectives = [
+    "default-src 'self'",
+    IS_PROD
+      ? "script-src 'self'"
+      : "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https:",
+    IS_PROD ? "connect-src 'self'" : "connect-src 'self' ws: wss:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'self' https://*.google.com https://*.googleapis.com https://*.googleusercontent.com https://*.run.app https://aistudio.google.com",
+  ].join("; ");
+
   app.use((_req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Content-Security-Policy", cspDirectives);
     next();
   });
 
-  // ── Health check ──────────────────────────────────────────────────────────
+  // Rate limiters (in-memory sliding window per client IP)
+  const authLimiter = createRateLimiter({
+    name: "authentication",
+    windowMs: 5 * 60_000,
+    maxRequests: 10,
+    message: "Too many sign-in attempts. Wait a few minutes and try again.",
+  });
+  const keyTestLimiter = createRateLimiter({
+    name: "NVIDIA key checks",
+    windowMs: 60_000,
+    maxRequests: 10,
+  });
+  const toolRunLimiter = createRateLimiter({
+    name: "tool execution",
+    windowMs: 60_000,
+    maxRequests: 30,
+  });
+  const investigationLimiter = createRateLimiter({
+    name: "investigations",
+    windowMs: 5 * 60_000,
+    maxRequests: 10,
+  });
+
+  // ── Public Health & Authentication Endpoints ─────────────────────────────
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true, timestamp: new Date().toISOString() });
   });
+
+  app.get("/api/auth/status", (req, res) => {
+    const authRequired = isAuthRequired();
+    res.json({
+      authRequired,
+      authenticated: !authRequired || isRequestAuthenticated(req),
+      tokenConfigured: Boolean(getConfiguredAccessToken()),
+      mode: IS_PROD ? "production" : "development",
+    });
+  });
+
+  app.post("/api/auth/login", authLimiter, (req, res) => {
+    const configured = getConfiguredAccessToken();
+    if (!configured) {
+      if (IS_PROD) {
+        res.status(503).json({ error: "Server access token is not configured." });
+        return;
+      }
+      res.json({ ok: true, authRequired: false, sessionToken: null });
+      return;
+    }
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success || !timingSafeTokenEqual(parsed.data.token, configured)) {
+      res.status(401).json({ error: "Invalid access token.", code: "INVALID_TOKEN" });
+      return;
+    }
+    const sessionToken = createSessionToken();
+    res.json({ ok: true, authRequired: true, sessionToken });
+  });
+
+  app.post("/api/auth/logout", (req, res) => {
+    revokeSessionToken(extractBearerToken(req));
+    res.json({ ok: true });
+  });
+
+  // Protect every other /api/* route
+  app.use("/api", requireAuth);
 
   // ── NVIDIA Nemotron VL Configuration ──────────────────────────────────────
   app.get("/api/nvidia/status", (_req, res) => {
     res.json(getNvidiaStatus());
   });
 
-  app.post("/api/nvidia/configure", async (req, res) => {
+  app.post("/api/nvidia/configure", keyTestLimiter, async (req, res) => {
     const parsed = configureNvidiaSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "Please enter a valid NVIDIA API key." });
@@ -197,7 +297,7 @@ async function startServer(): Promise<void> {
     res.json({ status: getNvidiaStatus() });
   });
 
-  app.post("/api/nvidia/test", async (req, res) => {
+  app.post("/api/nvidia/test", keyTestLimiter, async (req, res) => {
     const parsed = testNvidiaSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: "Invalid connection test payload." });
@@ -255,7 +355,7 @@ async function startServer(): Promise<void> {
   });
 
   // ── Direct Single Tool Execution ──────────────────────────────────────────
-  app.post("/api/tools/run", async (req, res) => {
+  app.post("/api/tools/run", toolRunLimiter, async (req, res) => {
     const parsed = toolRunSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "Provide a valid toolId and target." });
@@ -274,7 +374,7 @@ async function startServer(): Promise<void> {
     res.json(result);
   });
 
-  app.post("/api/tools/run-image", upload.single("image"), async (req, res) => {
+  app.post("/api/tools/run-image", toolRunLimiter, upload.single("image"), async (req, res) => {
     const file = req.file;
     const toolId = String(req.body?.toolId || "image_exif").trim();
     if (!file) {
@@ -368,7 +468,17 @@ async function startServer(): Promise<void> {
   });
 
   // ── Live Multi-Agent Investigation Streaming (SSE) ────────────────────────
-  app.post("/api/investigations/start", async (req, res) => {
+  app.post("/api/investigations/start", investigationLimiter, async (req, res) => {
+    const maxConcurrent = getMaxConcurrentInvestigations();
+    if (getActiveInvestigationCount() >= maxConcurrent) {
+      res.setHeader("Retry-After", "10");
+      res.status(429).json({
+        error: `Maximum concurrent investigations reached (${maxConcurrent}). Wait for an active run to finish.`,
+        code: "CONCURRENCY_LIMIT",
+      });
+      return;
+    }
+
     if (!getNvidiaApiKey()) {
       res.status(400).json({
         error: "NVIDIA API key is required before starting an investigation. Configure it in Settings.",
@@ -423,8 +533,18 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post("/api/investigations/start-image", upload.single("image"), async (req, res) => {
+  app.post("/api/investigations/start-image", investigationLimiter, upload.single("image"), async (req, res) => {
     const file = req.file;
+    const maxConcurrent = getMaxConcurrentInvestigations();
+    if (getActiveInvestigationCount() >= maxConcurrent) {
+      cleanupFile(file?.path);
+      res.setHeader("Retry-After", "10");
+      res.status(429).json({
+        error: `Maximum concurrent investigations reached (${maxConcurrent}). Wait for an active run to finish.`,
+        code: "CONCURRENCY_LIMIT",
+      });
+      return;
+    }
     if (!getNvidiaApiKey()) {
       cleanupFile(file?.path);
       res.status(400).json({
