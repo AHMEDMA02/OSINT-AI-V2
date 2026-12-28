@@ -5,6 +5,7 @@ import type {
   InvestigationRecord,
   InvestigationTemplate,
   NvidiaStatus,
+  OptionalKeyStatus,
   RiskLevel,
   TargetType,
   ToolDefinition,
@@ -157,6 +158,8 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     }),
+
+  getOptionalKeysStatus: () => jsonRequest<OptionalKeyStatus[]>("/api/settings/keys-status"),
 
   getAgents: () => jsonRequest<Array<Omit<AgentSnapshot, "status" | "currentTask" | "tasksCompleted" | "findingsProduced" | "durationMs" | "errors" | "warnings">>>("/api/agents"),
 

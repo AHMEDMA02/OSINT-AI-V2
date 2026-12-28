@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import type { AppSettings, NvidiaStatus } from "../shared/types.js";
+import type { AppSettings, NvidiaStatus, OptionalKeyStatus } from "../shared/types.js";
 
 const PROJECT_ROOT = path.resolve(process.cwd());
 export const DATA_DIR = path.join(PROJECT_ROOT, "data");
@@ -68,11 +68,56 @@ export function redactSecrets(input: string): string {
     out = out.split(key).join("[REDACTED_NVIDIA_KEY]");
   }
   out = out.replace(/nvapi-[A-Za-z0-9_-]{12,}/g, "nvapi-[REDACTED]");
-  const shodanKey = process.env.SHODAN_API_KEY;
-  if (shodanKey && shodanKey.length >= 8) {
-    out = out.split(shodanKey).join("[REDACTED_SHODAN_KEY]");
+  const envSecrets: Array<[string | undefined, string]> = [
+    [process.env.SHODAN_API_KEY, "[REDACTED_SHODAN_KEY]"],
+    [process.env.HIBP_API_KEY, "[REDACTED_HIBP_KEY]"],
+    [process.env.GITHUB_TOKEN, "[REDACTED_GITHUB_TOKEN]"],
+    [process.env.GRAVATAR_API_KEY, "[REDACTED_GRAVATAR_KEY]"],
+    [process.env.BRAVE_SEARCH_API_KEY, "[REDACTED_BRAVE_KEY]"],
+    [process.env.APP_ACCESS_TOKEN, "[REDACTED_ACCESS_TOKEN]"],
+  ];
+  for (const [secret, label] of envSecrets) {
+    const trimmed = secret?.trim();
+    if (trimmed && trimmed.length >= 8) {
+      out = out.split(trimmed).join(label);
+    }
   }
   return out;
+}
+
+export function getOptionalKeysStatus(): OptionalKeyStatus[] {
+  return [
+    {
+      envVar: "GITHUB_TOKEN",
+      label: "GitHub Personal Access Token",
+      configured: Boolean(process.env.GITHUB_TOKEN?.trim()),
+      usedBy: "Email identity pipeline & GitHub intelligence (raises API rate limits)",
+    },
+    {
+      envVar: "GRAVATAR_API_KEY",
+      label: "Gravatar REST API v3 Key",
+      configured: Boolean(process.env.GRAVATAR_API_KEY?.trim()),
+      usedBy: "Email identity pipeline & Gravatar v3 profile lookup",
+    },
+    {
+      envVar: "BRAVE_SEARCH_API_KEY",
+      label: "Brave Search API Key",
+      configured: Boolean(process.env.BRAVE_SEARCH_API_KEY?.trim()),
+      usedBy: "Email identity pipeline exact-email web search",
+    },
+    {
+      envVar: "HIBP_API_KEY",
+      label: "Have I Been Pwned API Key",
+      configured: Boolean(process.env.HIBP_API_KEY?.trim()),
+      usedBy: "Email breach exposure checks",
+    },
+    {
+      envVar: "SHODAN_API_KEY",
+      label: "Shodan API Key",
+      configured: Boolean(process.env.SHODAN_API_KEY?.trim()),
+      usedBy: "IP & infrastructure port/vulnerability intelligence",
+    },
+  ];
 }
 
 export function setNvidiaConfig(params: {

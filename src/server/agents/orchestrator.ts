@@ -144,7 +144,7 @@ function getAgentForTool(toolId: string): AgentId {
   }
   if (["shodan_intel", "email_breach"].includes(toolId)) return "threat";
   if (["username_scan", "github_intel"].includes(toolId)) return "social";
-  if (["email_mx_intel", "gravatar_lookup"].includes(toolId)) return "email";
+  if (["email_mx_intel", "email_identity_pipeline", "gravatar_lookup"].includes(toolId)) return "email";
   if (["phone_intel", "image_exif", "image_vision_vl"].includes(toolId)) return "identity";
   return "web";
 }

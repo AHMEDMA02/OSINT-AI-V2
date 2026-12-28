@@ -13,6 +13,7 @@ import {
 } from "./infrastructure.js";
 import {
   toolEmailBreach,
+  toolEmailIdentityPipeline,
   toolEmailMxIntel,
   toolGithubIntel,
   toolGravatarLookup,
@@ -140,12 +141,25 @@ const BASE_TOOLS: Array<Omit<ToolDefinition, "confidenceWeight">> = [
     depthTier: "quick",
   },
   {
-    id: "gravatar_lookup",
-    name: "Gravatar Profile Lookup",
+    id: "email_identity_pipeline",
+    name: "Email Identity Pipeline",
     category: "identity",
-    description: "Checks public SHA-256 Gravatar profiles for published display names, bios, locations, and linked accounts.",
+    description:
+      "Separates confirmed email-linked accounts (Gravatar v3, GitHub commit/email search, Brave exact-phrase, 1-hop links) from scored username variants and manual login-walled site checks.",
     supportedTargets: ["email"],
-    sourceName: "Gravatar Public API",
+    sourceName: "Gravatar v3 + GitHub + Brave",
+    requiresKey: "GITHUB_TOKEN, GRAVATAR_API_KEY, BRAVE_SEARCH_API_KEY (optional)",
+    defaultReliability: "high",
+    depthTier: "quick",
+  },
+  {
+    id: "gravatar_lookup",
+    name: "Gravatar v3 Profile Lookup",
+    category: "identity",
+    description: "Checks Gravatar v3 SHA-256 profiles including verified_accounts and self-published links.",
+    supportedTargets: [],
+    sourceName: "Gravatar v3 API",
+    requiresKey: "GRAVATAR_API_KEY (optional)",
     defaultReliability: "high",
     depthTier: "standard",
   },
@@ -153,8 +167,8 @@ const BASE_TOOLS: Array<Omit<ToolDefinition, "confidenceWeight">> = [
     id: "username_scan",
     name: "Username Footprint (24 Sites)",
     category: "social",
-    description: "Checks 24 public platforms via APIs and HTTP verification (GitHub, GitLab, Reddit, Keybase, Dev.to, HuggingFace, etc.).",
-    supportedTargets: ["username", "email"],
+    description: "Checks 24 public platforms with per-site rules and typed found / not_found / unknown outcomes.",
+    supportedTargets: ["username"],
     sourceName: "Public APIs & HTTP",
     defaultReliability: "medium",
     depthTier: "quick",
@@ -164,8 +178,9 @@ const BASE_TOOLS: Array<Omit<ToolDefinition, "confidenceWeight">> = [
     name: "GitHub Intelligence",
     category: "social",
     description: "Retrieves public GitHub profile details, company, location, website, social links, and top repositories.",
-    supportedTargets: ["username", "email"],
+    supportedTargets: ["username"],
     sourceName: "GitHub REST API",
+    requiresKey: "GITHUB_TOKEN (optional)",
     defaultReliability: "high",
     depthTier: "quick",
   },
@@ -288,6 +303,7 @@ export async function executeTool(
       case "bgp_asn": outcome = await toolBgpAsn(target, signal); break;
       case "email_mx_intel": outcome = await toolEmailMxIntel(target); break;
       case "email_breach": outcome = await toolEmailBreach(target, signal); break;
+      case "email_identity_pipeline": outcome = await toolEmailIdentityPipeline(target, signal); break;
       case "gravatar_lookup": outcome = await toolGravatarLookup(target, signal); break;
       case "username_scan": outcome = await toolUsernameScan(target, signal); break;
       case "github_intel": outcome = await toolGithubIntel(target, signal); break;

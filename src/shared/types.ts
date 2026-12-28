@@ -260,3 +260,90 @@ export interface InvestigationTemplate {
   focusAgents: AgentId[];
   exampleTarget: string;
 }
+
+export type SourceOutcome = "found" | "not_found" | "unknown";
+
+export type UnknownReason =
+  | "blocked"
+  | "rate_limited"
+  | "timeout"
+  | "error"
+  | "missing_key"
+  | "login_required";
+
+export interface SourceCheckRecord {
+  source: string;
+  url?: string;
+  outcome: SourceOutcome;
+  reason?: UnknownReason;
+  statusCode?: number;
+  detail?: string;
+}
+
+export interface ConfirmedEmailAccount {
+  platform: string;
+  handle?: string;
+  url: string;
+  displayName?: string;
+  avatarUrl?: string;
+  bio?: string;
+  location?: string;
+  evidenceType:
+    | "github_commit_email"
+    | "github_public_email"
+    | "gravatar_v3_profile"
+    | "gravatar_verified_account"
+    | "brave_exact_email"
+    | "self_published_link";
+  evidenceDetail: string;
+  source: string;
+  sourceUrl: string;
+}
+
+export interface PossibleEmailMatch {
+  platform: string;
+  handle: string;
+  variant: string;
+  url: string;
+  displayName?: string;
+  avatarUrl?: string;
+  bio?: string;
+  location?: string;
+  score: number;
+  reasons: string[];
+  source: string;
+  method: "public_api" | "http_profile";
+}
+
+export interface ManualCheckSite {
+  platform: string;
+  searchUrl: string;
+  label: "not checked automatically";
+  reason: string;
+}
+
+export interface EmailPipelineResult {
+  email: string;
+  isRoleAccount: boolean;
+  usernameVariants: string[];
+  linkedAccounts: ConfirmedEmailAccount[];
+  possibleMatches: PossibleEmailMatch[];
+  manualChecks: ManualCheckSite[];
+  sourceOutcomes: SourceCheckRecord[];
+  summary: {
+    confirmedCount: number;
+    possibleCount: number;
+    unknownCount: number;
+    notFoundCount: number;
+    manualCount: number;
+    text: string;
+  };
+}
+
+export interface OptionalKeyStatus {
+  envVar: string;
+  label: string;
+  configured: boolean;
+  usedBy: string;
+}
+

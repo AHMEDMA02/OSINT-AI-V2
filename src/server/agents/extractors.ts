@@ -291,8 +291,85 @@ export function ingestToolResult(
       evidenceIds: [ev.id],
       agentId: "threat",
     });
-  } else if (res.toolId === "gravatar_lookup" && d.profileUrl) {
-    const ev = makeEvidence(`Public Gravatar profile found for ${d.email}`, d);
+  } else if (res.toolId === "email_identity_pipeline") {
+    const summaryText =
+      d.summary?.text ||
+      `${(d.linkedAccounts || []).length} confirmed, ${(d.possibleMatches || []).length} possible, ${(d.sourceOutcomes || []).filter((s: any) => s.outcome === "unknown").length} could not be checked`;
+    const ev = makeEvidence(`Email identity pipeline for ${d.email}: ${summaryText}`, {
+      summary: d.summary,
+      linkedAccounts: d.linkedAccounts,
+      possibleMatches: (d.possibleMatches || []).slice(0, 12),
+      sourceOutcomes: d.sourceOutcomes,
+    });
+
+    // Group A: Linked to this email (direct evidence only)
+    for (const acc of d.linkedAccounts || []) {
+      const evAcc = ctx.addEvidence({
+        toolId: res.toolId,
+        sourceName: acc.source || res.sourceName,
+        sourceUrl: acc.sourceUrl || acc.url,
+        target: d.email,
+        summary: acc.evidenceDetail,
+        rawSnippet: JSON.stringify(acc),
+        reliability: "high",
+        agentId,
+      });
+      const node = ctx.addEntity({
+        value: `${acc.platform}:${acc.handle || acc.url}`,
+        type: "social",
+        confidence: 0.94,
+        status: "verified",
+        source: acc.source || res.toolId,
+        evidenceId: evAcc.id,
+      });
+      ctx.addEdge({
+        fromId: rootNode.id,
+        toId: node.id,
+        relation: "linked_to_email",
+        toolId: res.toolId,
+        evidenceId: evAcc.id,
+        confidence: 0.94,
+      });
+      if (acc.displayName) {
+        const n = ctx.addEntity({ value: acc.displayName, type: "name", confidence: 0.88, status: "verified", source: acc.source, evidenceId: evAcc.id });
+        ctx.addEdge({ fromId: node.id, toId: n.id, relation: "display_name", toolId: res.toolId, evidenceId: evAcc.id });
+      }
+      if (acc.location) {
+        const n = ctx.addEntity({ value: acc.location, type: "location", confidence: 0.8, status: "inferred", source: acc.source, evidenceId: evAcc.id });
+        ctx.addEdge({ fromId: node.id, toId: n.id, relation: "self_reported_location", toolId: res.toolId, evidenceId: evAcc.id });
+      }
+    }
+
+    ctx.addFinding({
+      category: "identity",
+      title: `Email Account Discovery: ${summaryText}`,
+      detail: `Confirmed (linked to email): ${(d.linkedAccounts || []).length}. Possible matches (unverified variants): ${(d.possibleMatches || []).length}. Could not be checked (blocked/rate-limited/timeout/missing key): ${(d.sourceOutcomes || []).filter((s: any) => s.outcome === "unknown").length}. Manual check sites (not checked automatically): ${(d.manualChecks || []).map((m: any) => m.platform).join(", ")}.${d.isRoleAccount ? " Role address detected — username variant scan skipped." : ""}`,
+      status: (d.linkedAccounts || []).length > 0 ? "verified" : "unverified",
+      confidence: (d.linkedAccounts || []).length > 0 ? 0.92 : 0.6,
+      reliability: (d.linkedAccounts || []).length > 0 ? "high" : "medium",
+      evidenceIds: [ev.id],
+      agentId,
+    });
+
+    // Group B: Possible matches (ownership NOT proven — never merged into confirmed identity)
+    if (Array.isArray(d.possibleMatches) && d.possibleMatches.length > 0) {
+      const sample = d.possibleMatches
+        .slice(0, 8)
+        .map((m: any) => `${m.platform}:${m.handle} (${Math.round((m.score || 0) * 100)}%)`)
+        .join(", ");
+      ctx.addFinding({
+        category: "social",
+        title: `${d.possibleMatches.length} Possible Account Match(es) (Unverified)`,
+        detail: `Generated from username variants (${(d.usernameVariants || []).join(", ")}). Ownership is NOT proven from handle similarity alone. Top matches: ${sample}.`,
+        status: "unverified",
+        confidence: 0.45,
+        reliability: "low",
+        evidenceIds: [ev.id],
+        agentId: "social",
+      });
+    }
+  } else if (res.toolId === "gravatar_lookup" && d.outcome === "found" && d.profileUrl) {
+    const ev = makeEvidence(`Public Gravatar v3 profile found for ${d.email}`, d);
     if (d.displayName) {
       const n = ctx.addEntity({ value: d.displayName, type: "name", confidence: 0.9, status: "verified", source: res.toolId, evidenceId: ev.id });
       ctx.addEdge({ fromId: rootNode.id, toId: n.id, relation: "display_name", toolId: res.toolId, evidenceId: ev.id });
@@ -301,14 +378,16 @@ export function ingestToolResult(
       const n = ctx.addEntity({ value: d.currentLocation, type: "location", confidence: 0.8, status: "verified", source: res.toolId, evidenceId: ev.id });
       ctx.addEdge({ fromId: rootNode.id, toId: n.id, relation: "self_reported_location", toolId: res.toolId, evidenceId: ev.id });
     }
-    for (const acc of d.accounts || []) {
-      const n = ctx.addEntity({ value: `${acc.shortname}:${acc.username}`, type: "social", confidence: 0.92, status: "verified", source: res.toolId, evidenceId: ev.id });
+    for (const acc of d.verifiedAccounts || d.accounts || []) {
+      const label = acc.serviceLabel || acc.serviceType || acc.shortname || "verified";
+      const val = acc.username ? `${label}:${acc.username}` : `${label}:${acc.url}`;
+      const n = ctx.addEntity({ value: val, type: "social", confidence: 0.92, status: "verified", source: res.toolId, evidenceId: ev.id });
       ctx.addEdge({ fromId: rootNode.id, toId: n.id, relation: "linked_profile", toolId: res.toolId, evidenceId: ev.id });
     }
     ctx.addFinding({
       category: "identity",
-      title: `Gravatar Profile: ${d.displayName || d.preferredUsername || "Found"}`,
-      detail: `Public profile at ${d.profileUrl}. Linked accounts: ${(d.accounts || []).map((a: any) => a.shortname).join(", ") || "none"}. Location: ${d.currentLocation || "n/a"}.`,
+      title: `Gravatar v3 Profile: ${d.displayName || d.preferredUsername || "Found"}`,
+      detail: `Public profile at ${d.profileUrl}. Verified accounts: ${(d.verifiedAccounts || []).map((a: any) => a.serviceLabel || a.serviceType).join(", ") || "none"}. Location: ${d.currentLocation || "n/a"}.`,
       status: "verified",
       confidence: 0.91,
       reliability: "high",
@@ -316,13 +395,18 @@ export function ingestToolResult(
       agentId,
     });
   } else if (res.toolId === "username_scan" && Array.isArray(d.accounts)) {
-    const ev = makeEvidence(`Scanned ${d.platformsChecked} public platforms for '${d.username}' — ${d.foundCount} match(es)`, d.accounts);
+    const derivedFromEmail = Boolean(d.targetWasEmail) || res.target.includes("@");
+    const unknownText = d.unknownCount ? `, ${d.unknownCount} could not be checked` : "";
+    const ev = makeEvidence(
+      `Scanned ${d.platformsChecked} public platforms for '${d.username}' — ${d.foundCount} match(es)${unknownText}`,
+      { accounts: d.accounts, unknownCount: d.unknownCount, notFoundCount: d.notFoundCount }
+    );
     for (const acc of d.accounts) {
       const sNode = ctx.addEntity({
         value: `${acc.platform}:${d.username}`,
         type: "social",
-        confidence: acc.method === "public_api" ? 0.92 : 0.72,
-        status: acc.method === "public_api" ? "verified" : "unverified",
+        confidence: derivedFromEmail ? 0.4 : acc.method === "public_api" ? 0.9 : 0.7,
+        status: derivedFromEmail ? "unverified" : acc.method === "public_api" ? "inferred" : "unverified",
         source: res.toolId,
         evidenceId: ev.id,
       });
@@ -330,39 +414,62 @@ export function ingestToolResult(
     }
     ctx.addFinding({
       category: "social",
-      title: `Username Matches on ${d.foundCount} of ${d.platformsChecked} Platforms`,
+      title: `Username Matches on ${d.foundCount} of ${d.platformsChecked} Platforms${derivedFromEmail ? " (Possible Match)" : ""}`,
       detail: d.foundCount
-        ? `Matched: ${d.accounts.map((a: any) => `${a.platform} (${a.method})`).join(", ")}. Note: identical usernames across sites do not prove single ownership without profile corroboration.`
-        : `No matching public accounts found across the ${d.platformsChecked} checked platforms.`,
-      status: d.accounts.some((a: any) => a.method === "public_api") ? "inferred" : "unverified",
-      confidence: d.foundCount > 0 ? 0.78 : 0.7,
-      reliability: "medium",
+        ? `Matched: ${d.accounts.map((a: any) => `${a.platform} (${a.method})`).join(", ")}.${unknownText ? ` Unknown/blocked: ${d.unknownCount}.` : ""} ${derivedFromEmail ? "Derived from email local part — ownership is NOT proven." : "Identical usernames across sites do not prove single ownership without corroboration."}`
+        : `No matching public accounts confirmed across checked platforms${unknownText}.`,
+      status: derivedFromEmail ? "unverified" : d.accounts.some((a: any) => a.method === "public_api") ? "inferred" : "unverified",
+      confidence: derivedFromEmail ? 0.4 : d.foundCount > 0 ? 0.75 : 0.65,
+      reliability: derivedFromEmail ? "low" : "medium",
       evidenceIds: [ev.id],
       agentId,
     });
   } else if (res.toolId === "github_intel" && d.login) {
-    const ev = makeEvidence(`GitHub public profile retrieved for @${d.login}`, d);
-    const ghNode = ctx.addEntity({ value: `github:${d.login}`, type: "social", confidence: 0.96, status: "verified", source: res.toolId, evidenceId: ev.id });
-    ctx.addEdge({ fromId: rootNode.id, toId: ghNode.id, relation: "github_profile", toolId: res.toolId, evidenceId: ev.id });
-    if (d.name) {
-      const n = ctx.addEntity({ value: d.name, type: "name", confidence: 0.9, status: "verified", source: res.toolId, evidenceId: ev.id });
-      ctx.addEdge({ fromId: ghNode.id, toId: n.id, relation: "profile_name", toolId: res.toolId, evidenceId: ev.id });
-    }
-    if (d.company) {
-      const n = ctx.addEntity({ value: d.company, type: "org", confidence: 0.85, status: "verified", source: res.toolId, evidenceId: ev.id });
-      ctx.addEdge({ fromId: ghNode.id, toId: n.id, relation: "affiliated_org", toolId: res.toolId, evidenceId: ev.id });
-    }
-    if (d.location) {
-      const n = ctx.addEntity({ value: d.location, type: "location", confidence: 0.8, status: "inferred", source: res.toolId, evidenceId: ev.id });
-      ctx.addEdge({ fromId: ghNode.id, toId: n.id, relation: "self_reported_location", toolId: res.toolId, evidenceId: ev.id });
+    const derivedFromEmail = Boolean(d.targetWasEmail) || res.target.includes("@");
+    const ev = makeEvidence(
+      derivedFromEmail
+        ? `Possible GitHub match @${d.login} derived from email local part (ownership NOT proven)`
+        : `GitHub public profile retrieved for @${d.login}`,
+      d
+    );
+    const ghNode = ctx.addEntity({
+      value: `github:${d.login}`,
+      type: "social",
+      confidence: derivedFromEmail ? 0.4 : 0.96,
+      status: derivedFromEmail ? "unverified" : "verified",
+      source: res.toolId,
+      evidenceId: ev.id,
+    });
+    ctx.addEdge({
+      fromId: rootNode.id,
+      toId: ghNode.id,
+      relation: derivedFromEmail ? "possible_match" : "github_profile",
+      toolId: res.toolId,
+      evidenceId: ev.id,
+    });
+    if (!derivedFromEmail) {
+      if (d.name) {
+        const n = ctx.addEntity({ value: d.name, type: "name", confidence: 0.9, status: "verified", source: res.toolId, evidenceId: ev.id });
+        ctx.addEdge({ fromId: ghNode.id, toId: n.id, relation: "profile_name", toolId: res.toolId, evidenceId: ev.id });
+      }
+      if (d.company) {
+        const n = ctx.addEntity({ value: d.company, type: "org", confidence: 0.85, status: "verified", source: res.toolId, evidenceId: ev.id });
+        ctx.addEdge({ fromId: ghNode.id, toId: n.id, relation: "affiliated_org", toolId: res.toolId, evidenceId: ev.id });
+      }
+      if (d.location) {
+        const n = ctx.addEntity({ value: d.location, type: "location", confidence: 0.8, status: "inferred", source: res.toolId, evidenceId: ev.id });
+        ctx.addEdge({ fromId: ghNode.id, toId: n.id, relation: "self_reported_location", toolId: res.toolId, evidenceId: ev.id });
+      }
     }
     ctx.addFinding({
       category: "social",
-      title: `GitHub Profile: @${d.login} (${d.publicRepos} public repos)`,
-      detail: `Name: ${d.name || "n/a"}, Company: ${d.company || "n/a"}, Location: ${d.location || "n/a"}, Followers: ${d.followers}, Created: ${d.createdAt?.slice(0, 10) || "n/a"}.`,
-      status: "verified",
-      confidence: 0.95,
-      reliability: "high",
+      title: derivedFromEmail
+        ? `Possible GitHub Match: @${d.login} (Unverified)`
+        : `GitHub Profile: @${d.login} (${d.publicRepos} public repos)`,
+      detail: `${derivedFromEmail ? "Matched only by email local part — ownership NOT proven. " : ""}Name: ${d.name || "n/a"}, Company: ${d.company || "n/a"}, Location: ${d.location || "n/a"}, Followers: ${d.followers}, Created: ${d.createdAt?.slice(0, 10) || "n/a"}.`,
+      status: derivedFromEmail ? "unverified" : "verified",
+      confidence: derivedFromEmail ? 0.4 : 0.95,
+      reliability: derivedFromEmail ? "low" : "high",
       evidenceIds: [ev.id],
       agentId,
     });

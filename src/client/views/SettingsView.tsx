@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   CheckCircle2,
   AlertCircle,
@@ -8,7 +8,13 @@ import {
   RotateCcw,
   Trash2,
 } from "lucide-react";
-import type { AppSettings, InvestigationDepth, NvidiaStatus, ToolDefinition } from "../../shared/types";
+import type {
+  AppSettings,
+  InvestigationDepth,
+  NvidiaStatus,
+  OptionalKeyStatus,
+  ToolDefinition,
+} from "../../shared/types";
 import { api, type NvidiaTestResult } from "../api";
 import { formatDuration, formatTimestamp } from "../components/StatusText";
 
@@ -34,6 +40,22 @@ export function SettingsView({
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<NvidiaTestResult | null>(null);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [optionalKeys, setOptionalKeys] = useState<OptionalKeyStatus[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getOptionalKeysStatus()
+      .then((rows) => {
+        if (active) setOptionalKeys(rows);
+      })
+      .catch(() => {
+        if (active) setOptionalKeys([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleTest = async () => {
     setTesting(true);
@@ -245,6 +267,45 @@ export function SettingsView({
             )}
           </div>
         </form>
+      </section>
+
+      {/* Optional OSINT API Keys */}
+      <section className="bg-[#0F1623] border border-slate-800/80 rounded-xl p-6 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-white">Optional OSINT API Keys</h2>
+          <p className="text-xs text-slate-400 mt-1">
+            Configured via server environment variables. Values are never sent to the browser.
+          </p>
+        </div>
+        <div className="divide-y divide-slate-800/60 border border-slate-800 rounded-lg bg-[#090D16]">
+          {optionalKeys.length === 0 ? (
+            <p className="px-4 py-3 text-xs text-slate-500">Key status unavailable.</p>
+          ) : (
+            optionalKeys.map((item) => (
+              <div
+                key={item.envVar}
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-3 text-xs"
+              >
+                <div className="min-w-0">
+                  <p className="font-medium text-slate-200">
+                    {item.label}{" "}
+                    <span className="font-mono text-[11px] text-slate-500">({item.envVar})</span>
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">{item.usedBy}</p>
+                </div>
+                <span
+                  className={`shrink-0 font-mono text-[11px] px-2 py-0.5 rounded border ${
+                    item.configured
+                      ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-400"
+                      : "bg-slate-800/80 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  {item.configured ? "Configured" : "Not set"}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
       </section>
 
       {/* Investigation Defaults */}

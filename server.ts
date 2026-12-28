@@ -9,6 +9,7 @@ import {
   getAppSettings,
   getNvidiaApiKey,
   getNvidiaStatus,
+  getOptionalKeysStatus,
   getToolWeights,
   resetToolWeights,
   setNvidiaConfig,
@@ -326,6 +327,10 @@ async function startServer(): Promise<void> {
       return;
     }
     res.json(updateAppSettings(parsed.data));
+  });
+
+  app.get("/api/settings/keys-status", (_req, res) => {
+    res.json(getOptionalKeysStatus());
   });
 
   app.get("/api/agents", (_req, res) => {

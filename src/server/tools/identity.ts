@@ -1,16 +1,21 @@
 import dns from "node:dns/promises";
 import crypto from "node:crypto";
 import { parsePhoneNumberFromString } from "libphonenumber-js";
+import {
+  MANUAL_CHECK_PLATFORMS,
+  ROLE_PREFIXES,
+  runSingleUsernameScan,
+  toolEmailIdentityPipeline,
+  typedFetch,
+  USERNAME_PLATFORMS,
+} from "./emailPipeline.js";
+
+export { toolEmailIdentityPipeline };
 
 const DISPOSABLE_DOMAINS = new Set([
   "mailinator.com", "guerrillamail.com", "10minutemail.com", "tempmail.com",
   "throwawaymail.com", "yopmail.com", "trashmail.com", "sharklasers.com",
   "getnada.com", "temp-mail.org", "dispostable.com", "fakeinbox.com",
-]);
-
-const ROLE_PREFIXES = new Set([
-  "admin", "administrator", "support", "info", "contact", "sales",
-  "help", "security", "abuse", "postmaster", "webmaster", "noreply", "no-reply", "billing",
 ]);
 
 async function fetchJson(url: string, timeoutMs = 8000, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<any | null> {
@@ -157,143 +162,159 @@ export async function toolEmailBreach(email: string, signal?: AbortSignal): Prom
 export async function toolGravatarLookup(email: string, signal?: AbortSignal): Promise<{ data: Record<string, any>; sourceUrl?: string }> {
   const clean = email.trim().toLowerCase();
   const hash = crypto.createHash("sha256").update(clean).digest("hex");
-  const url = `https://en.gravatar.com/${hash}.json`;
-  const data = await fetchJson(url, 8000, {}, signal);
-  const entry = data?.entry?.[0];
-  if (!entry) return { data: {}, sourceUrl: `https://gravatar.com/${hash}` };
+  const url = `https://api.gravatar.com/v3/profiles/${hash}`;
+  const apiKey = process.env.GRAVATAR_API_KEY?.trim();
+  const headers: Record<string, string> = {};
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const res = await typedFetch(url, { expectJson: true, timeoutMs: 8000, headers, signal });
+  if (res.outcome === "not_found") {
+    return {
+      data: {
+        email: clean,
+        outcome: "not_found",
+        authenticated: Boolean(apiKey),
+      },
+      sourceUrl: `https://gravatar.com/${hash}`,
+    };
+  }
+  if (res.outcome !== "found" || !res.json || typeof res.json !== "object") {
+    return {
+      data: {
+        email: clean,
+        outcome: "unknown",
+        reason: res.reason || "error",
+        statusCode: res.statusCode,
+        error: res.error || "Gravatar v3 lookup failed.",
+        authenticated: Boolean(apiKey),
+      },
+      sourceUrl: `https://gravatar.com/${hash}`,
+    };
+  }
+
+  const p = res.json;
+  const verifiedAccounts = Array.isArray(p.verified_accounts)
+    ? p.verified_accounts
+        .filter((a: any) => !a?.is_hidden && a?.url)
+        .map((a: any) => ({
+          serviceType: a.service_type,
+          serviceLabel: a.service_label,
+          url: a.url,
+        }))
+    : [];
+  const links = Array.isArray(p.links)
+    ? p.links.map((l: any) => ({ label: l.label, url: l.url })).filter((l: any) => l.url)
+    : [];
 
   return {
     data: {
       email: clean,
-      displayName: entry.displayName || undefined,
-      preferredUsername: entry.preferredUsername || undefined,
-      currentLocation: entry.currentLocation || undefined,
-      aboutMe: entry.aboutMe || undefined,
-      profileUrl: entry.profileUrl || undefined,
-      accounts: Array.isArray(entry.accounts)
-        ? entry.accounts.map((a: any) => ({ shortname: a.shortname, username: a.username, url: a.url }))
-        : [],
-      urls: Array.isArray(entry.urls) ? entry.urls : [],
+      outcome: "found",
+      authenticated: Boolean(apiKey),
+      displayName: p.display_name || undefined,
+      preferredUsername: p.preferred_username || undefined,
+      avatarUrl: p.avatar_url || undefined,
+      currentLocation: p.location || undefined,
+      aboutMe: p.description || undefined,
+      profileUrl: p.profile_url || `https://gravatar.com/${hash}`,
+      verifiedAccounts,
+      links,
     },
-    sourceUrl: entry.profileUrl || `https://gravatar.com/${hash}`,
+    sourceUrl: p.profile_url || `https://gravatar.com/${hash}`,
   };
 }
 
-interface PlatformCheck {
-  platform: string;
-  url: (u: string) => string;
-  profileUrl: (u: string) => string;
-  mode: "json_exists" | "html";
-  notFound?: string[];
-  extract?: (body: any, u: string) => boolean;
-}
-
-const PLATFORMS: PlatformCheck[] = [
-  { platform: "github", url: (u) => `https://api.github.com/users/${u}`, profileUrl: (u) => `https://github.com/${u}`, mode: "json_exists", extract: (j) => Boolean(j?.login) },
-  { platform: "gitlab", url: (u) => `https://gitlab.com/api/v4/users?username=${u}`, profileUrl: (u) => `https://gitlab.com/${u}`, mode: "json_exists", extract: (j) => Array.isArray(j) && j.length > 0 },
-  { platform: "reddit", url: (u) => `https://www.reddit.com/user/${u}/about.json`, profileUrl: (u) => `https://www.reddit.com/user/${u}/`, mode: "json_exists", extract: (j) => Boolean(j?.data?.name) },
-  { platform: "keybase", url: (u) => `https://keybase.io/_/api/1.0/user/lookup.json?usernames=${u}`, profileUrl: (u) => `https://keybase.io/${u}`, mode: "json_exists", extract: (j) => Array.isArray(j?.them) && j.them.some((t: any) => Boolean(t?.basics?.username)) },
-  { platform: "chess.com", url: (u) => `https://api.chess.com/pub/player/${u.toLowerCase()}`, profileUrl: (u) => `https://www.chess.com/member/${u}`, mode: "json_exists", extract: (j) => Boolean(j?.username) },
-  { platform: "lichess", url: (u) => `https://lichess.org/api/user/${u}`, profileUrl: (u) => `https://lichess.org/@/${u}`, mode: "json_exists", extract: (j) => Boolean(j?.id && !j?.error) },
-  { platform: "dev.to", url: (u) => `https://dev.to/api/users/by_username?url=${u}`, profileUrl: (u) => `https://dev.to/${u}`, mode: "json_exists", extract: (j) => Boolean(j?.username) },
-  { platform: "hackernews", url: (u) => `https://hacker-news.firebaseio.com/v0/user/${u}.json`, profileUrl: (u) => `https://news.ycombinator.com/user?id=${u}`, mode: "json_exists", extract: (j) => Boolean(j?.id) },
-  { platform: "dockerhub", url: (u) => `https://hub.docker.com/v2/users/${u}/`, profileUrl: (u) => `https://hub.docker.com/u/${u}`, mode: "json_exists", extract: (j) => Boolean(j?.username) },
-  { platform: "pypi", url: (u) => `https://pypi.org/user/${u}/`, profileUrl: (u) => `https://pypi.org/user/${u}/`, mode: "html", notFound: ["page not found", "404"] },
-  { platform: "npm", url: (u) => `https://www.npmjs.com/~${u}`, profileUrl: (u) => `https://www.npmjs.com/~${u}`, mode: "html", notFound: ["not found", "404"] },
-  { platform: "medium", url: (u) => `https://medium.com/@${u}`, profileUrl: (u) => `https://medium.com/@${u}`, mode: "html", notFound: ["page not found", "404"] },
-  { platform: "hackerrank", url: (u) => `https://www.hackerrank.com/profile/${u}`, profileUrl: (u) => `https://www.hackerrank.com/profile/${u}`, mode: "html", notFound: ["something went wrong", "404"] },
-  { platform: "leetcode", url: (u) => `https://leetcode.com/u/${u}/`, profileUrl: (u) => `https://leetcode.com/u/${u}/`, mode: "html", notFound: ["page not found", "404"] },
-  { platform: "replit", url: (u) => `https://replit.com/@${u}`, profileUrl: (u) => `https://replit.com/@${u}`, mode: "html", notFound: ["repl not found", "404"] },
-  { platform: "steam", url: (u) => `https://steamcommunity.com/id/${u}`, profileUrl: (u) => `https://steamcommunity.com/id/${u}`, mode: "html", notFound: ["specified profile could not be found"] },
-  { platform: "linktree", url: (u) => `https://linktr.ee/${u}`, profileUrl: (u) => `https://linktr.ee/${u}`, mode: "html", notFound: ["page isn't available", "page isn’t available"] },
-  { platform: "letterboxd", url: (u) => `https://letterboxd.com/${u}/`, profileUrl: (u) => `https://letterboxd.com/${u}/`, mode: "html", notFound: ["can't find the page"] },
-  { platform: "codepen", url: (u) => `https://codepen.io/${u}`, profileUrl: (u) => `https://codepen.io/${u}`, mode: "html", notFound: ["404"] },
-  { platform: "behance", url: (u) => `https://www.behance.net/${u}`, profileUrl: (u) => `https://www.behance.net/${u}`, mode: "html", notFound: ["page not found", "404"] },
-  { platform: "mastodon.social", url: (u) => `https://mastodon.social/api/v1/accounts/lookup?acct=${u}`, profileUrl: (u) => `https://mastodon.social/@${u}`, mode: "json_exists", extract: (j) => Boolean(j?.acct) },
-  { platform: "bluesky", url: (u) => `https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=${u}.bsky.social`, profileUrl: (u) => `https://bsky.app/profile/${u}.bsky.social`, mode: "json_exists", extract: (j) => Boolean(j?.did) },
-  { platform: "huggingface", url: (u) => `https://huggingface.co/api/users/${u}/overview`, profileUrl: (u) => `https://huggingface.co/${u}`, mode: "json_exists", extract: (j) => Boolean(j?.user || j?.name) },
-  { platform: "crates.io", url: (u) => `https://crates.io/api/v1/users/${u}`, profileUrl: (u) => `https://crates.io/users/${u}`, mode: "json_exists", extract: (j) => Boolean(j?.user?.login) },
-];
-
 export async function toolUsernameScan(rawTarget: string, signal?: AbortSignal): Promise<{ data: Record<string, any> }> {
-  const username = (rawTarget.includes("@") ? rawTarget.split("@")[0] : rawTarget).trim().replace(/^@/, "");
+  const isEmailTarget = rawTarget.includes("@");
+  const username = (isEmailTarget ? rawTarget.split("@")[0] : rawTarget).trim().replace(/^@/, "");
   if (!username) return { data: {} };
-  const enc = encodeURIComponent(username);
-  const found: Array<{ platform: string; url: string; method: string }> = [];
 
-  await Promise.all(
-    PLATFORMS.map(async (p) => {
-      try {
-        const combined = signal && typeof AbortSignal.any === "function"
-          ? AbortSignal.any([AbortSignal.timeout(6500), signal])
-          : AbortSignal.timeout(6500);
-        const res = await fetch(p.url(enc), {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-            Accept: p.mode === "json_exists" ? "application/json" : "text/html",
-          },
-          redirect: "follow",
-          signal: combined,
-        });
-        if (res.status !== 200) return;
+  const scan = await runSingleUsernameScan(username, signal);
+  const manualChecks = MANUAL_CHECK_PLATFORMS.map((m) => ({
+    platform: m.platform,
+    searchUrl: m.searchUrl(rawTarget.trim(), username),
+    label: "not checked automatically" as const,
+    reason: m.reason,
+  }));
 
-        if (p.mode === "json_exists") {
-          const json = await res.json().catch(() => null);
-          if (json && p.extract?.(json, username)) {
-            found.push({ platform: p.platform, url: p.profileUrl(enc), method: "public_api" });
-          }
-        } else {
-          const text = (await res.text()).slice(0, 60000).toLowerCase();
-          if (p.notFound?.some((nf) => text.includes(nf))) return;
-          if (!text.includes(username.toLowerCase())) return;
-          found.push({ platform: p.platform, url: p.profileUrl(enc), method: "http_profile" });
-        }
-      } catch {
-        // ignore network timeout
-      }
-    })
-  );
-
-  found.sort((a, b) => a.platform.localeCompare(b.platform));
   return {
     data: {
       username,
-      platformsChecked: PLATFORMS.length,
-      foundCount: found.length,
-      accounts: found,
+      targetWasEmail: isEmailTarget,
+      ownershipNote: isEmailTarget
+        ? "Possible matches only — derived from email local part; ownership is NOT verified."
+        : undefined,
+      platformsChecked: USERNAME_PLATFORMS.length,
+      foundCount: scan.foundCount,
+      notFoundCount: scan.notFoundCount,
+      unknownCount: scan.unknownCount,
+      accounts: scan.found,
+      sourceOutcomes: scan.results,
+      manualChecks,
     },
   };
 }
 
 export async function toolGithubIntel(rawTarget: string, signal?: AbortSignal): Promise<{ data: Record<string, any>; sourceUrl?: string }> {
-  const username = (rawTarget.includes("@") ? rawTarget.split("@")[0] : rawTarget).trim().replace(/^@/, "");
+  const isEmailTarget = rawTarget.includes("@");
+  const username = (isEmailTarget ? rawTarget.split("@")[0] : rawTarget).trim().replace(/^@/, "");
   const enc = encodeURIComponent(username);
+  const token = process.env.GITHUB_TOKEN?.trim();
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
   const profileUrl = `https://api.github.com/users/${enc}`;
-  const profile = await fetchJson(profileUrl, 9000, { Accept: "application/vnd.github+json" }, signal);
-  if (!profile?.login) return { data: {}, sourceUrl: `https://github.com/${enc}` };
+  const res = await typedFetch(profileUrl, { expectJson: true, timeoutMs: 9000, headers, signal });
+  if (res.outcome === "not_found") {
+    return {
+      data: { username, outcome: "not_found", targetWasEmail: isEmailTarget },
+      sourceUrl: `https://github.com/${enc}`,
+    };
+  }
+  if (res.outcome !== "found" || !res.json?.login) {
+    return {
+      data: {
+        username,
+        outcome: "unknown",
+        reason: res.reason || "error",
+        statusCode: res.statusCode,
+        error: res.error || "GitHub lookup failed.",
+        targetWasEmail: isEmailTarget,
+      },
+      sourceUrl: `https://github.com/${enc}`,
+    };
+  }
 
-  const repos = await fetchJson(
+  const profile = res.json;
+  const reposRes = await typedFetch(
     `https://api.github.com/users/${enc}/repos?sort=updated&per_page=8`,
-    9000,
-    { Accept: "application/vnd.github+json" },
-    signal
+    { expectJson: true, timeoutMs: 9000, headers, signal }
   );
+  const repos = reposRes.outcome === "found" && Array.isArray(reposRes.json) ? reposRes.json : [];
 
-  const topRepos = Array.isArray(repos)
-    ? repos.map((r: any) => ({
-        name: r.name,
-        url: r.html_url,
-        language: r.language,
-        stars: r.stargazers_count,
-        description: r.description?.slice(0, 140),
-        updatedAt: r.updated_at,
-      }))
-    : [];
+  const topRepos = repos.map((r: any) => ({
+    name: r.name,
+    url: r.html_url,
+    language: r.language,
+    stars: r.stargazers_count,
+    description: r.description?.slice(0, 140),
+    updatedAt: r.updated_at,
+  }));
 
   return {
     data: {
+      outcome: "found",
+      targetWasEmail: isEmailTarget,
+      ownershipVerifiedFromEmail: false,
+      ownershipNote: isEmailTarget
+        ? "Possible match only — matched by local part before '@'. Use Email Identity Pipeline for commit/email proof."
+        : undefined,
       login: profile.login,
       name: profile.name || undefined,
+      avatarUrl: profile.avatar_url || undefined,
       bio: profile.bio || undefined,
       company: profile.company || undefined,
       location: profile.location || undefined,
